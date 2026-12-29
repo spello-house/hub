@@ -1,0 +1,22 @@
+# The version the trying homes run goes to every home. A person starts this, and names the version, so that what goes out is
+# what they meant. The environment `everyone` is where GitHub is told who may approve it (hub/README.md in the brand's repo).
+name: To everyone
+on:
+  workflow_dispatch:
+    inputs: { version: { description: "The version, as the trying homes show it", required: true } }
+concurrency: { group: release }
+permissions: { contents: read }
+jobs:
+  main:
+    runs-on: ubuntu-latest
+    environment: everyone
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: next, fetch-depth: 0 }
+      - run: |
+          version=$(sed -n 's/^version: "\(.*\)"$/\1/p' spello/config.yaml)
+          test "$version" = "$WANT" || { echo "::error::The trying homes run $version, not $WANT"; exit 1; }
+          hours=$(( ($(date +%s) - $(git log -1 --format=%ct -- spello/config.yaml)) / 3600 )); echo "On the trying homes for $hours hours"
+          git push origin HEAD:main
+        env: { WANT: "${{ inputs.version }}" }
