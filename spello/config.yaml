@@ -1,0 +1,23 @@
+name: Spello
+version: "0.2.0"
+slug: spello
+description: The Spello home app, running on your own hub
+url: https://spello.house
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: application
+boot: auto
+homeassistant: "2026.12.0"
+homeassistant_api: true
+ingress: true
+ingress_port: 8099
+panel_title: Spello
+panel_icon: mdi:home-heart
+panel_admin: false
+map:
+  - app_config:rw
+watchdog: http://[HOST]:8099/health
+stage: experimental
+image: "ghcr.io/spello-house/spello"
