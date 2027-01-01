@@ -37,6 +37,8 @@ export function line({ url, token, log, onUp, onMoved }) {
       d.ws.on('close', () => { clearInterval(beat); ha = null; for (const a of asks.values()) { clearTimeout(a.t); a.no(new Error('closed')); } again(); });
       log('connected to Home Assistant', version);
       for (const event_type of ['area_registry_updated', 'floor_registry_updated', 'device_registry_updated', 'entity_registry_updated']) await say({ type: 'subscribe_events', event_type }, () => onMoved());
+      // a scene or its hour changed in Home Assistant's own editor: it says so by loading them again
+      for (const domain of ['script', 'automation']) await say({ type: 'subscribe_trigger', trigger: { platform: 'event', event_type: 'call_service', event_data: { domain, service: 'reload' } } }, () => onMoved()).catch((e) => log('not told of changes to', domain, e.message));
       onUp();
     } catch (e) { log('waiting for Home Assistant:', e.message); if (!ha) again(); }
   }

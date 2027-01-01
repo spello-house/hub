@@ -2,7 +2,7 @@
 // inside the house: no address outside it appears in this file, and none is needed.
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,7 +44,7 @@ const server = createServer(async (req, res) => {
   if (path === '/health') return json(res, ha.connected ? 200 : 503, { spello: SPELLO_VERSION, home_assistant: ha.version, connected: ha.connected });
   if (stranger(req)) { res.writeHead(403); return res.end(); }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
-  if (path === '/api/home') { try { const me = await person(req); return json(res, 200, { ...(await book.view(me, true)).home, me: { name: me.name, access: me.access }, spello: SPELLO_VERSION }); } catch (e) { log('home:', e.message); return json(res, 503, { error: 'home-assistant' }); } }
+  if (path === '/api/home') { try { const me = await person(req); return json(res, 200, { ...(await book.view(me, true)).home, me: { name: me.name, access: me.access, code: await book.coded() }, spello: SPELLO_VERSION }); } catch (e) { log('home:', e.message); return json(res, 503, { error: 'home-assistant' }); } }
   const file = normalize(join(WEB, path === '/' ? 'index.html' : path));
   if (!file.startsWith(resolve(WEB) + sep)) { res.writeHead(403); return res.end(); }
   try {
@@ -88,3 +88,4 @@ server.on('upgrade', (req, socket, head) => {
 if (!TOKEN) { log('no token for Home Assistant: run this as a Home Assistant app, or set HA_TOKEN'); process.exit(1); }
 for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => process.exit(0));
 server.listen(Number(PORT), () => { log(`Spello ${SPELLO_VERSION} on ${PORT}`); void ha.hold(); });
+readFile('/data/options.json', 'utf8').then((t) => book.forgot(JSON.parse(t).reset_manager_code), () => {}).catch((e) => log('the code:', e.message));

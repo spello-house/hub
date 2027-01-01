@@ -16,14 +16,23 @@ const WORD = { light: 'אור', switch: 'מתג', climate: 'מזגן', cover: '�
 const HELPERS = /^(input_|timer$|todo$|select$|number$|button$)/;
 export const NO_ROOM = 'עוד לא שויך לחדר';
 
+/** a label of Home Assistant that keeps a device out of the app */
+export const HIDDEN = 'לא מוצג ב-Spello';
 /** where an entity belongs in the app, or null when it is not for a person */
-function place(domain, cls) {
+export function place(domain, cls) {
   if (domain === 'cover' && DOORS.has(cls)) return 'more';
   if (OPERATE[domain]) return OPERATE[domain];
   if (domain === 'camera' || domain === 'alarm_control_panel') return 'security';
+  if (domain === 'event' && cls === 'doorbell') return 'security';
   if (domain === 'binary_sensor' && GUARD.has(cls)) return 'security';
   if (domain === 'sensor' && MEASURE.has(cls)) return 'reading';
   return null;
+}
+
+/** A machine that none of the app's pictures fit (a washing machine, a printer): the one line of it a person would ask about */
+export function mainWord(list) {
+  const of = (test) => list.find((s) => s.entity_id.startsWith('sensor.') && test(s.attributes ?? {}));
+  return of((a) => a.device_class === 'enum') ?? of((a) => !a.device_class && !a.unit_of_measurement && !a.state_class) ?? of((a) => a.unit_of_measurement) ?? list.find((s) => s.entity_id.startsWith('binary_sensor.')) ?? null;
 }
 
 /** "Living room ceiling" inside the living room is "ceiling" */
@@ -55,7 +64,8 @@ export function overlay({ entities = [], states = [], ...raw }, file) {
 
 export function buildHome(raw, own = {}) {
   const { raw: from, file } = Array.isArray(own.rooms) ? overlay(raw, own) : { raw, file: own };
-  const { floors = [], areas = [], devices = [], entities = [], states = [], config = {}, prefs = null, shabbat = null } = from;
+  const { floors = [], areas = [], devices = [], entities = [], states = [], config = {}, prefs = null, shabbat = null, labels = [] } = from;
+  const out = labels.find((l) => l.name === HIDDEN)?.label_id ?? null;
   const hide = new Set(file.hide ?? []), names = file.names ?? {}, outdoor = new Set(file.outdoor ?? []);
   const areaOf = new Map(areas.map((a) => [a.area_id, a])), device = new Map(devices.map((d) => [d.id, d])), reg = new Map(entities.map((e) => [e.entity_id, e]));
   const floorName = new Map(floors.map((f) => [f.floor_id, f.name]));
@@ -66,20 +76,32 @@ export function buildHome(raw, own = {}) {
   const battery = new Map();
   for (const s of states) if (s.entity_id.startsWith('sensor.') && s.attributes?.device_class === 'battery') { const d = reg.get(s.entity_id)?.device_id; if (d && !battery.has(d)) battery.set(d, s.entity_id); }
 
+  // a device that is one thing to a person is called by its own name, whatever its parts are called
+  const visible = (id) => { const e = reg.get(id); return !(hide.has(id) || e?.hidden_by || e?.disabled_by || e?.entity_category || (out && (e?.labels?.includes(out) || device.get(e?.device_id)?.labels?.includes(out)))); };
+  const parts = new Map(), placedDevice = new Map();
+  for (const s of states) {
+    const e = reg.get(s.entity_id), d = e?.device_id; if (!d || !visible(s.entity_id)) continue;
+    const cat = place(s.entity_id.split('.')[0], s.attributes?.device_class);
+    if (cat && !['reading', 'security'].includes(cat)) parts.set(d, (parts.get(d) ?? 0) + 1);
+    const g = placedDevice.get(d) ?? { any: false, list: [] }; g.any ||= Boolean(cat); g.list.push(s); placedDevice.set(d, g);
+  }
+  const words = new Set([...placedDevice].flatMap(([d, g]) => (!g.any && (device.get(d)?.area_id || g.list.some((s) => reg.get(s.entity_id)?.area_id)) && device.get(d)?.entry_type !== 'service' ? [mainWord(g.list)?.entity_id] : [])).filter(Boolean));
+  const named = (id, e, d, cat) => names[id] ?? (e?.name || null) ?? (d?.name_by_user && ((parts.get(d.id) === 1 && !['reading', 'security'].includes(cat)) || id.startsWith('event.')) ? d.name_by_user : null);
+
   const items = [], routines = [], mapping = {}, models = {};
   let loose = false;
   for (const s of [...states].sort((a, b) => a.entity_id.localeCompare(b.entity_id))) {
     const id = s.entity_id, domain = id.split('.')[0], e = reg.get(id);
-    if (hide.has(id) || e?.hidden_by || e?.disabled_by || e?.entity_category) continue;
-    const full = names[id] ?? s.attributes?.friendly_name ?? id;
-    if (domain === 'script' || domain === 'scene') { if (!String(e?.unique_id ?? '').startsWith(PREFIX) && (!file.routines || file.routines.includes(id))) routines.push({ entity_id: id, name: full }); continue; } // the app's own scenes are in it already
+    if (!visible(id)) continue;
+    const full = names[id] ?? (e?.name || null) ?? s.attributes?.friendly_name ?? id;
+    if (domain === 'script' || domain === 'scene') { if (!(domain === 'script' && String(e?.unique_id ?? '').startsWith(PREFIX)) && (!file.routines || file.routines.includes(id))) routines.push({ entity_id: id, name: full }); continue; } // the app's own scenes are in it already
     if (file.placed && !file.placed.has(id)) continue;
-    const cat = file.lamp?.has(id) ? 'light' : place(domain, s.attributes?.device_class);
+    const cat = file.lamp?.has(id) ? 'light' : place(domain, s.attributes?.device_class) ?? (words.has(id) ? 'reading' : null);
     if (!cat) continue;
     const d = e?.device_id ? device.get(e.device_id) : undefined;
     const area = areaOf.get(e?.area_id ?? d?.area_id ?? '');
-    if (!area) { if (HELPERS.test(domain)) continue; loose = true; }
-    items.push({ id, code: id, name: names[id] ?? shortName(full, area?.name, WORD[domain] ?? full), cat, area: area?.name ?? NO_ROOM, battery: e?.device_id ? battery.get(e.device_id) ?? null : null });
+    if (!area) { if (HELPERS.test(domain) || (cat === 'reading' && !e?.device_id)) continue; loose = true; } // a figure with no device is a sum somebody keeps, not a thing that waits for a room
+    items.push({ id, code: id, name: names[id] ?? shortName(named(id, e, d, cat) ?? (words.has(id) ? d?.name_by_user ?? d?.name ?? full : full), area?.name, WORD[domain] ?? full), cat, area: area?.name ?? NO_ROOM, battery: e?.device_id ? battery.get(e.device_id) ?? null : null });
     mapping[id] = { entity_id: id, status: 'exists', verified: 'home-assistant', source: 'home-assistant' };
     if (domain === 'camera' && d?.model) models[id] = d.model;
   }

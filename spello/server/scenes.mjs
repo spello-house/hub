@@ -1,10 +1,13 @@
-// A scene of the app, written as a Home Assistant script. The house runs it, so it finishes when the phone is closed, and
-// a voice, a button on the wall or a clock can start it like any other script. Pure: index.mjs does the talking.
+// A scene of the app is a Home Assistant script, and nothing else: what it does, and the words it was made with, are both
+// in it (variables.spello). So it finishes when the phone is closed, a voice, a button or a clock can start it, and Home
+// Assistant's own backup holds it. Whoever changes it there has the last word. Pure: desk.mjs does the talking.
+import { createHash } from 'node:crypto';
 import { resolve } from './steps.mjs';
 
 export const PREFIX = 'spello_';
 export const scriptId = (id) => PREFIX + String(id).toLowerCase().replace(/[^a-z0-9_]/g, '_');
 const ICON = { leave: 'mdi:home-export-outline', arrive: 'mdi:home-import-outline', evening: 'mdi:weather-sunset', night: 'mdi:weather-night', morning: 'mdi:weather-sunny', custom: 'mdi:creation' };
+const MODES = new Set(['morning', 'day', 'evening', 'night', 'guarded', 'away']);
 const TO = new Set(['on', 'off', 'open', 'closed']), PARTS = new Set(['lights', 'covers', 'climate']), ALARM = { disarm: 'alarm_disarm', arm_home: 'alarm_arm_home', arm_away: 'alarm_arm_away' };
 
 /** What every home starts with. The steps speak of rooms, never of devices, so they fit a home nobody has seen. */
@@ -23,13 +26,13 @@ export function defaults(home) {
 export function clean(s) {
   if (!s || typeof s !== 'object' || !/^[\w-]{1,40}$/.test(s.id ?? '') || typeof s.name !== 'string' || !s.name.trim() || !Array.isArray(s.steps) || s.steps.length > 400) return null;
   const steps = s.steps.flatMap((x) => {
-    if (x?.kind === 'room' && typeof x.room === 'string' && PARTS.has(x.part) && TO.has(x.to)) return [{ kind: 'room', room: x.room, part: x.part, to: x.to }];
+    if (x?.kind === 'room' && /^(\*|a[\w-]{1,80})$/.test(x.room ?? '') && PARTS.has(x.part) && TO.has(x.to)) return [{ kind: 'room', room: x.room, part: x.part, to: x.to }];
     if (x?.kind === 'control' && /^[a-z_]+\.[a-z0-9_]+$/.test(x.entityId ?? '') && TO.has(x.to)) return [{ kind: 'control', entityId: x.entityId, to: x.to }];
     if (x?.kind === 'alarm' && ALARM[x.to]) return [{ kind: 'alarm', to: x.to }];
     if (x?.kind === 'vacuum' && ['start', 'dock'].includes(x.to)) return [{ kind: 'vacuum', to: x.to }];
     return [];
   });
-  return { id: s.id, name: s.name.trim().slice(0, 60), icon: ICON[s.icon] ? s.icon : 'custom', suggest: Array.isArray(s.suggest) ? s.suggest.filter((x) => typeof x === 'string').slice(0, 8) : [], confirm: Boolean(s.confirm), steps };
+  return { id: s.id, name: s.name.trim().slice(0, 60), icon: ICON[s.icon] ? s.icon : 'custom', suggest: Array.isArray(s.suggest) ? s.suggest.filter((x) => MODES.has(x)).slice(0, 8) : [], confirm: Boolean(s.confirm), steps };
 }
 
 const DEAD = ['unavailable', 'unknown'];
@@ -67,17 +70,58 @@ export function sequence(steps, controls, panel) {
   const body = move.length ? [{ parallel: move }] : [];
   return alarm?.to === 'disarm' ? [...guard, ...body] : [...body, ...guard];
 }
-export const script = (scene, controls, panel) => ({ alias: scene.name, icon: ICON[scene.icon] ?? ICON.custom, description: 'סצנה של Spello. עורכים אותה באפליקציה; שינוי שנעשה כאן יידרס.', mode: 'single', max_exceeded: 'silent', sequence: sequence(scene.steps, controls, panel) });
+// ---------- what is ours, and what somebody changed ----------
+/** the same thing, however Home Assistant's editor happened to write it down */
+const plain = (x) => (Array.isArray(x) ? x.map(plain) : x && typeof x === 'object' ? Object.fromEntries(Object.keys(x).sort().filter((k) => k !== 'metadata' && !(x[k] && typeof x[k] === 'object' && !Array.isArray(x[k]) && !Object.keys(x[k]).length)).map((k) => [k, plain(x[k])])) : x);
+export const seal = (x) => createHash('sha1').update(JSON.stringify(plain(x))).digest('hex').slice(0, 12);
+/** until 0.3 the app wrote over whatever was there, and said so in the description */
+const before3 = (body) => !body?.variables?.spello && /יידרס/.test(body?.description ?? '');
+const SAYS = 'נכתב מ-Spello. אפשר לשנות גם כאן: מה שמשתנה כאן נשאר, ו-Spello לא כותבת מעליו.';
+
+export function script(scene, controls, panel, was = null) {
+  const steps = sequence(scene.steps, controls, panel), own = was?.icon && !Object.values(ICON).includes(was.icon) && scene.icon === 'custom' ? was.icon : null;
+  return { alias: scene.name, icon: own ?? ICON[scene.icon] ?? ICON.custom, description: SAYS, mode: 'single', max_exceeded: 'silent', variables: { spello: { v: 1, n: scene.n ?? 0, confirm: scene.confirm, suggest: scene.suggest, steps: scene.steps, seal: seal(steps) } }, sequence: steps };
+}
+/** the scene a script was written from, or null when it is not one of ours. `edited`: what it does was changed in Home Assistant */
+export function fromScript(key, body) {
+  const d = body?.variables?.spello; if (!d || !Array.isArray(d.steps)) return null;
+  const s = clean({ id: key.slice(PREFIX.length), name: String(body.alias ?? key), icon: Object.keys(ICON).find((k) => ICON[k] === body.icon) ?? 'custom', suggest: d.suggest, confirm: d.confirm, steps: d.steps });
+  return s && { ...s, n: Number(d.n) || 0, edited: seal(body.sequence) !== d.seal, ...(seal(body.sequence) !== d.seal ? { bold: /alarm_disarm|lock\.(unlock|open)/.test(JSON.stringify(body.sequence)) } : {}) };
+}
+
+// ---------- a scene by the clock: an automation of Home Assistant ----------
+export const AT = `${PREFIX}at_`;
+const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+/** when, as somebody sent it, or null when it is not a time */
+export function cleanAt(at) {
+  if (!at || typeof at !== 'object') return null;
+  const days = DAYS.filter((d) => Array.isArray(at.days) && at.days.includes(d)); if (!days.length) return null;
+  if (at.by === 'time') return /^([01]\d|2[0-3]):[0-5]\d$/.test(at.time ?? '') ? { by: 'time', time: at.time, days } : null;
+  if (at.by === 'sunset' || at.by === 'sunrise') { const shift = Math.round(Number(at.shift ?? 0)); return Math.abs(shift) <= 120 ? { by: at.by, shift, days } : null; }
+  return null;
+}
+const hm = (m) => `${m < 0 ? '-' : ''}${String(Math.floor(Math.abs(m) / 60)).padStart(2, '0')}:${String(Math.abs(m) % 60).padStart(2, '0')}:00`;
+const does = (b) => [b.triggers, b.conditions, b.actions];
+export function clock(scene, at, entity) {
+  const body = { triggers: [at.by === 'time' ? { trigger: 'time', at: `${at.time}:00` } : { trigger: 'sun', event: at.by, offset: hm(at.shift) }], conditions: at.days.length === 7 ? [] : [{ condition: 'time', weekday: at.days }], actions: [{ action: 'script.turn_on', target: { entity_id: entity } }] };
+  return { alias: `Spello · ${scene.name}, לפי שעה`, description: SAYS, mode: 'single', variables: { spello: { v: 1, at, seal: seal(does(body)) } }, ...body };
+}
+export const fromClock = (body) => { const d = body?.variables?.spello, at = cleanAt(d?.at); return d ? { ...(at ?? { by: 'time', time: '00:00', days: [] }), edited: !at || seal(does(body)) !== d.seal } : null; };
+/** an automation nobody but the app has touched: only such a one is written again */
+export const ours = (body) => before3(body) || (Boolean(body?.variables?.spello) && seal(does(body)) === body.variables.spello.seal);
+/** what the clock may start: not a scene that turns the alarm off */
+export const clockSafe = (scene) => voiceSafe(scene);
+
 /** what a voice may start: anything but a scene that turns the alarm off */
-export const voiceSafe = (scene) => !scene.steps.some((s) => s.kind === 'alarm' && s.to === 'disarm');
+export const voiceSafe = (scene) => (scene.edited ? !scene.bold : !scene.steps.some((s) => s.kind === 'alarm' && s.to === 'disarm'));
 /** the words for them: "הפעל את לילה טוב", and a name of two words or more by itself */
 export function sentences(scenes) {
   const plain = (n) => n.replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim(), list = scenes.map((s) => ({ s, name: plain(s.name) })).filter((x) => x.name);
-  return {
-    alias: 'Spello · סצנות בקול', description: 'המילים שמפעילות את הסצנות של Spello. נכתב מהאפליקציה; שינוי שנעשה כאן יידרס.', mode: 'parallel',
+  const body = {
     triggers: list.map(({ s, name }) => ({ trigger: 'conversation', id: scriptId(s.id), command: [`(הפעל|הפעילי|תפעיל|תפעילי|להפעיל|הרץ|תריץ) [את] [הסצנה|סצנת] ${name}`, ...(name.includes(' ') ? [name] : [])] })), conditions: [],
     actions: [{ action: 'script.turn_on', target: { entity_id: 'script.{{ trigger.id }}' } }, { set_conversation_response: 'בסדר' }],
   };
+  return { alias: 'Spello · סצנות בקול', description: SAYS, mode: 'parallel', variables: { spello: { v: 1, seal: seal(does(body)) } }, ...body };
 }
 /** how things were, in the words of scene.apply */
 export const before = (ids, states) => Object.fromEntries(ids.map((id) => { const { friendly_name, icon, entity_picture, ...a } = states.get(id).attributes ?? {}; return [id, { state: states.get(id).state, ...a }]; }));
